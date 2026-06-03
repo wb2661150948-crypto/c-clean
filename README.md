@@ -15,10 +15,14 @@
 ## 快速开始
 
 ```bash
-# 安装依赖
+# 1. 下载项目
+git clone https://github.com/wb2661150948-crypto/c-clean.git
+cd c-clean
+
+# 2. 安装依赖
 pip install -r requirements.txt
 
-# 启动
+# 3. 启动
 python app.py
 ```
 
