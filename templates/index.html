@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>C 盘空间分析器</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <h1>磁盘空间分析器</h1>
+  <div class="drives" id="drives"></div>
+  <div class="toolbar">
+    <button class="btn" onclick="startScan()">扫描选中磁盘</button>
+    <button class="btn btn-outline" onclick="startScanDeep()">深度扫描 AppData</button>
+    <span id="scan-status"></span>
+  </div>
+  <div id="summary"></div>
+  <div id="legend" style="display:none">
+    <span class="legend-dot safe"></span> 可清理
+    <span class="legend-dot caution"></span> 需谨慎
+    <span class="legend-dot danger"></span> 系统文件
+    <span class="legend-dot none"></span> 未知
+  </div>
+  <div id="breadcrumb" style="display:none"></div>
+  <div id="treemap"></div>
+  <div id="filelist-section" style="display:none">
+    <h3>文件列表 <span style="font-size:12px;color:#64748b;font-weight:400">（右键可直接打开文件夹）</span></h3>
+    <div id="filelist"></div>
+  </div>
+  <div id="ctx-menu" class="ctx-menu" style="display:none">
+    <div class="ctx-item" onclick="ctxOpen()">📂 打开文件夹</div>
+    <div class="ctx-item" onclick="ctxDrill()">🔍 查看内部</div>
+    <div class="ctx-item ctx-delete" onclick="ctxDelete()">🗑 删除（移至回收站）</div>
+  </div>
+</div>
+
+<script>
+let selected = 'C:/';
+let scanData = null;
+let navStack = []; // [{path, data}]
+let currentData = null;
+let isDeep = false;
+let ctxTarget = null;
+
+// --- 右键菜单 ---
+document.addEventListener('click', () => {
+  document.getElementById('ctx-menu').style.display = 'none';
+});
+function showCtx(e, node) {
+  e.preventDefault();
+  ctxTarget = node;
+  let menu = document.getElementById('ctx-menu');
+  menu.style.display = 'block';
+  menu.style.left = (e.pageX + 5) + 'px';
+  menu.style.top = (e.pageY - 10) + 'px';
+}
+function ctxOpen() {
+  if (ctxTarget) openDir(ctxTarget.path);
+  document.getElementById('ctx-menu').style.display = 'none';
+}
+function ctxDrill() {
+  if (ctxTarget) drillDown(ctxTarget);
+  document.getElementById('ctx-menu').style.display = 'none';
+}
+async function ctxDelete() {
+  if (!ctxTarget) return;
+  document.getElementById('ctx-menu').style.display = 'none';
+  const name = ctxTarget.name || ctxTarget.path.split('/').pop();
+  if (!confirm(`确定删除「${name}」吗？\n\n文件将移至回收站，可从回收站还原。`)) return;
+  const res = await fetch('/api/delete', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({path: ctxTarget.path})
+  });
+  const data = await res.json();
+  if (data.ok) {
+    alert(`已移至回收站：${name}`);
+    // Refresh current view
+    if (currentData) renderAll(currentData);
+  } else {
+    alert('删除失败：' + (data.error || '未知错误'));
+  }
+}
+
+// Fix: prevent context menu from showing when right-clicking inside the menu itself
+document.getElementById('ctx-menu').addEventListener('contextmenu', function(e) {
+  e.stopPropagation();
+});
+
+async function loadDrives() {
+  const res = await fetch('/api/drives');
+  const drives = await res.json();
+  document.getElementById('drives').innerHTML = drives.map(d => `
+    <div class="drive-card ${d.path===selected?'selected':''}"
+         onclick="selectDrive('${d.path}')" data-path="${d.path}">
+      <div class="drive-letter">${d.letter}盘</div>
+      <div class="drive-bar"><div class="drive-bar-fill" style="width:${d.pct}%"></div></div>
+      <div class="drive-info">已用 ${d.used_h} / ${d.total_h}</div>
+      <div class="drive-info">可用 ${d.free_h}</div>
+    </div>`).join('');
+}
+
+function selectDrive(p) {
+  selected = p;
+  document.querySelectorAll('.drive-card').forEach(c=>c.classList.remove('selected'));
+  document.querySelector(`[data-path="${p}"]`).classList.add('selected');
+}
+
+async function startScan() { isDeep = false; navStack = []; await doScan(selected); }
+async function startScanDeep() { isDeep = true; navStack = []; await doScan('C:/Users/26611/AppData'); }
+
+async function doScan(path) {
+  document.getElementById('scan-status').textContent = '扫描中...';
+  document.getElementById('treemap').innerHTML = '';
+  document.getElementById('summary').innerHTML = '';
+  document.getElementById('legend').style.display = 'none';
+  document.getElementById('filelist-section').style.display = 'none';
+
+  const res = await fetch('/api/scan?path='+encodeURIComponent(path));
+  currentData = await res.json();
+  document.getElementById('scan-status').textContent = '';
+  document.getElementById('legend').style.display = 'flex';
+  document.getElementById('filelist-section').style.display = 'block';
+
+  updateBreadcrumb(path);
+  renderAll(currentData);
+}
+
+function updateBreadcrumb(path) {
+  const parts = path.replace(/\\/g,'/').split('/').filter(p=>p);
+  let html = '<button class="breadcrumb-btn" onclick="goBack()">← 返回上一级</button> ';
+  for (let i=0; i<parts.length; i++) {
+    html += `<span class="breadcrumb-sep">›</span> ${parts[i]}`;
+  }
+  document.getElementById('breadcrumb').style.display = 'block';
+  document.getElementById('breadcrumb').innerHTML = html;
+}
+
+async function goBack() {
+  if (navStack.length === 0) {
+    // Go to parent of current
+    let parent = currentData.path.split('/').slice(0,-1).join('/');
+    if (!parent || parent.length < 3) parent = selected;
+    navStack = [];
+    await doScan(parent);
+    return;
+  }
+  let prev = navStack.pop();
+  currentData = prev.data;
+  updateBreadcrumb(prev.path);
+  renderAll(currentData);
+}
+
+async function drillDown(node) {
+  navStack.push({ path: currentData.path, data: currentData });
+  let res = await fetch('/api/scan?path='+encodeURIComponent(node.path));
+  currentData = await res.json();
+  updateBreadcrumb(node.path);
+  renderAll(currentData);
+  document.getElementById('treemap').scrollIntoView({behavior:'smooth'});
+}
+
+function openDir(path) {
+  fetch('/api/open?path='+encodeURIComponent(path));
+}
+
+function renderAll(data) {
+  let items = data.children.filter(c => c.size > 0);
+
+  // Summary
+  document.getElementById('summary').innerHTML = `
+    <div class="sum-card green">可清理 <b>${data.safe_human||'0 B'}</b></div>
+    <div class="sum-card yellow">需谨慎 <b>${data.caution_human||'0 B'}</b></div>
+    <div class="sum-card">总大小 <b>${data.size_human}</b></div>
+    <div class="sum-card">${data.name}</div>`;
+
+  // Treemap
+  renderTreemap(items, document.getElementById('treemap'), data.size);
+
+  // File list with descriptions
+  renderList(items, document.getElementById('filelist'));
+}
+
+function renderTreemap(items, container, total) {
+  container.innerHTML = '';
+  if (!items.length) { container.innerHTML = '<div class="empty">无数据</div>'; return; }
+
+  items.sort((a,b) => b.size - a.size);
+  let W = container.clientWidth || container.offsetWidth || 900;
+  if (W < 50) W = 900;
+  const H = Math.min(W * 0.6, 600);
+  container.style.position = 'relative';
+  container.style.width = '100%';
+  container.style.height = H + 'px';
+
+  let blocks = [];
+  function layout(items, x, y, w, h) {
+    if (!items.length || w < 30 || h < 30) return;
+    if (items.length === 1) {
+      blocks.push({...items[0], x, y, w: Math.max(w,30), h: Math.max(h,30)});
+      return;
+    }
+    let totalArea = items.reduce((s,i)=>s+i.size,0);
+    if (!totalArea) return;
+    let split = Math.floor(items.length / 2);
+    if (w >= h) {
+      let leftArea = items.slice(0,split).reduce((s,i)=>s+i.size,0);
+      let leftW = w * leftArea / totalArea;
+      layout(items.slice(0,split), x, y, leftW, h);
+      layout(items.slice(split), x+leftW, y, w-leftW, h);
+    } else {
+      let topArea = items.slice(0,split).reduce((s,i)=>s+i.size,0);
+      let topH = h * topArea / totalArea;
+      layout(items.slice(0,split), x, y, w, topH);
+      layout(items.slice(split), x, y+topH, w, h-topH);
+    }
+  }
+  layout(items, 0, 0, W, H);
+
+  blocks.forEach(b => {
+    if (b.w < 15 || b.h < 15) return;
+    let cls = 'block block-'+ (b.level || 'none');
+    let label = b.name;
+    let maxChars = Math.floor(b.w / 13);
+    if (label.length > maxChars && maxChars > 2) label = label.slice(0, maxChars-1) + '…';
+    let div = document.createElement('div');
+    div.className = cls;
+    div.style.cssText = `left:${b.x}px;top:${b.y}px;width:${Math.max(b.w-4,0)}px;height:${Math.max(b.h-4,0)}px`;
+    div.innerHTML = `<span class="block-label">${label}</span><span class="block-size">${b.size_human}</span>`;
+    div.title = `${b.name}\n大小: ${b.size_human}\n${b.description||''}\n点击深入查看`;
+    div.onclick = () => drillDown(b);
+    div.oncontextmenu = (e) => showCtx(e, b);
+    container.appendChild(div);
+  });
+}
+
+function renderList(items, container) {
+  container.innerHTML = items.map(it => {
+    let badge = '';
+    if (it.level === 'safe') badge = '<span class="list-badge safe">可清理</span>';
+    else if (it.level === 'caution') badge = '<span class="list-badge caution">需谨慎</span>';
+    else if (it.level === 'danger') badge = '<span class="list-badge danger">系统文件</span>';
+    const safePath = it.path.replace(/'/g, "\\'");
+    const safeName = it.name.replace(/'/g, "\\'");
+    return `
+    <div class="list-row" oncontextmenu="showCtx(event, {path:'${safePath}',name:'${safeName}'})">
+      <div class="list-main">
+        <span class="list-name" onclick="drillDown({path:'${safePath}',name:'${safeName}'})" title="点击查看内部">📁 ${it.name}</span>
+        ${badge}
+        ${it.description ? `<span class="list-desc">${it.description}</span>` : ''}
+      </div>
+      <div class="list-actions">
+        <span class="list-size">${it.size_human}</span>
+        <button class="btn btn-sm" onclick="event.stopPropagation(); openDir('${safePath}')">打开</button>
+      </div>
+    </div>`;
+  }).join('');
+  if (!items.length) container.innerHTML = '<div class="empty">该目录下无文件</div>';
+}
+
+loadDrives();
+</script>
+</body>
+</html>
